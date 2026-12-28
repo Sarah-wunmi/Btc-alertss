@@ -1,0 +1,2 @@
+entry_time,side,entry,stop,target,exit_time,exit,result,net_usd,reason
+2026-12-27 11:18,BUY,49777.43,49541.598965137855,50013.261034862146,2026-12-27 12:54,50003.25838265517,target,1.24,"Above EMA 200, Supertrend buy, Stochastic rose 20 to 30"

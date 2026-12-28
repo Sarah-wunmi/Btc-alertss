@@ -72,7 +72,7 @@ def exit_fill(side, stop, target, o, h, l):
     return None
 
 
-def backtest(m1, tf, sig=None):
+def backtest(m1, tf, sig=None, keep_open=False):
     if sig is None:
         sig = signals(candles(m1, tf))
     ts, o, h, l = (m1[x].to_numpy() for x in ("timestamp", "open", "high", "low"))
@@ -100,6 +100,10 @@ def backtest(m1, tf, sig=None):
             if hit:
                 break
         else:
+            if keep_open:                           # used by the live alert program
+                trades.append(dict(entry_time=int(ts[i]), side="BUY" if side == 1 else "SELL",
+                                   entry=entry, stop=stop, target=target, result="open"))
+                break
             continue                                # still open at end of data: not counted
         level, why = hit
         ex = max(level * (1 - SLIPPAGE), l[j]) if side == 1 else min(level * (1 + SLIPPAGE), h[j])

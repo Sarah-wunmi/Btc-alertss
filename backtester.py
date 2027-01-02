@@ -4,6 +4,10 @@ import numpy as np
 import pandas as pd
 
 TF = 3
+NAIRA_PER_USD = 1395.0        # your Exness rate
+START_NAIRA = 30_000.0
+STOCH_WINDOW = 1              # candles between the 20/80 touch and everything agreeing
+LOT_AFTER_FALL = None         # after reaching 90,000 and falling below: 0.01 or 0.02 (your choice)
 MARKETS = {  # units for 0.01 lot, commission and slippage per side (estimates)
     "BTCUSD": dict(units=0.01, commission=0.001, slippage=0.0002, digits=0),
     "EURUSD": dict(units=1000, commission=0.00003, slippage=0.00004, digits=5),
@@ -76,8 +80,8 @@ def table(m1):
     k = (100 * (c.close - lo) / (hi - lo).replace(0, np.nan)).rolling(3).mean()
     trend, line = supertrend(c)
     t = pd.DataFrame({"close": c.close, "ema": ema, "k": k, "st": trend, "stop": line})
-    buy = (t.close > ema) & (t.st == 1) & (k.rolling(10).min() <= 20) & (k >= 30) & (k > k.shift())
-    sell = (t.close < ema) & (t.st == -1) & (k.rolling(10).max() >= 80) & (k <= 70) & (k < k.shift())
+    buy = (t.close > ema) & (t.st == 1) & ((k.shift().rolling(STOCH_WINDOW).min() <= 20)) & (k >= 30) & (k > k.shift())
+    sell = (t.close < ema) & (t.st == -1) & ((k.shift().rolling(STOCH_WINDOW).max() >= 80)) & (k <= 70) & (k < k.shift())
     raw = pd.Series(np.where(buy, 1, np.where(sell, -1, 0)), index=t.index)
     t["side"] = raw.where(raw != raw.shift(), 0)          # only the first candle where all agree
 
@@ -88,7 +92,7 @@ def table(m1):
         h = pd.merge_asof(close_time, sw["hi"], on="known")
         l = pd.merge_asof(close_time, sw["lo"], on="known")
         res[tf], sup[tf] = h.hi.to_numpy(), l.lo.to_numpy()
-        if tf == 240:                                     # 4H market structure
+        if tf == 60:                                      # 1H market structure
             up = (h.hi > h.hi_prev) & (l.lo > l.lo_prev)  # higher high and higher low
             down = (h.hi < h.hi_prev) & (l.lo < l.lo_prev)
             t["htf"] = np.where(up, 1, np.where(down, -1, 0))
@@ -98,13 +102,27 @@ def table(m1):
         blocked |= (t.side.to_numpy() == 1) & (res[tf] > price) & (res[tf] < target)
         blocked |= (t.side.to_numpy() == -1) & (sup[tf] < price) & (sup[tf] > target)
     t["clear"] = ~blocked
+    side = t.side.to_numpy()
+    room = np.full(len(t), np.inf)    # distance from target to the next level, in units of risk
+    for tf in res:
+        for values, want in ((res[tf], 1), (sup[tf], -1)):
+            gap = (values - target) * want / np.abs(price - t.stop.to_numpy())
+            room = np.where((side == want) & (gap >= 0), np.minimum(room, gap), room)
+    t["room"] = room
     return t
 
 
-def allowed(row, price, market):
-    """The higher-timeframe checks plus 'is the reward bigger than the cost?'"""
-    cost = 2 * (MARKETS[market]["commission"] + MARKETS[market]["slippage"]) * price
-    return bool(row.htf == row.side and row.clear and abs(price - row.stop) > cost)
+def allowed(row, price):
+    """1H trend agrees and no 1H/2H/4H level sits before the target."""
+    return bool(row.htf == row.side and row.clear and (price - row.stop) * row.side > 0)
+
+
+def lot_for(state):
+    """0.01 until the money triples, then 0.02. None = you still have to choose."""
+    if state["balance"] >= 3 * START_NAIRA:
+        state["tripled"] = True
+        return 0.02
+    return LOT_AFTER_FALL if state.get("tripled") else 0.01
 
 
 def exit_fill(side, stop, target, o, h, l):
@@ -120,27 +138,40 @@ def exit_fill(side, stop, target, o, h, l):
     return None
 
 
-def pnl(market, side, raw_entry, raw_exit):
+def pnl(market, side, entry, exit_price, lot=0.01):
     p = MARKETS[market]
-    gross = side * (raw_exit - raw_entry) * p["units"]
-    cost = (p["commission"] + p["slippage"]) * (raw_entry + raw_exit) * p["units"]
+    units = p["units"] * lot / 0.01
+    gross = side * (exit_price - entry) * units * NAIRA_PER_USD
+    cost = (p["commission"] + p["slippage"]) * (entry + exit_price) * units * NAIRA_PER_USD
     return gross, cost, gross - cost
 
 
-def backtest(market, m1, t, filtered=True):
-    ts, o, h, l = (m1[x].to_numpy() for x in ("timestamp", "open", "high", "low"))
-    trades, used, free_at = [], set(), 0
+def candidates(market, m1, t):
+    """Every moment this market meets all rules during a session (before choosing between pairs)."""
+    ts, o = m1.timestamp.to_numpy(), m1.open.to_numpy()
+    out = []
     for row in t[t.side != 0].itertuples():
         ready = row.Index + TF * 60
         i = np.searchsorted(ts, ready)
         if i >= len(ts) or ts[i] - ready >= TF * 60:
             continue
         s = session_of(int(ts[i]))
-        if not s or s[1] in used or ts[i] < free_at:
+        if s and allowed(row, o[i]):
+            out.append((ready, -row.room, 0 if market == "BTCUSD" else 1, market, int(i), s, row.side, row.stop))
+    return out
+
+
+def simulate(data, cands, fall_back=0.01):
+    """One trade per session across both pairs. Returns trades, with naira balance."""
+    state = {"balance": START_NAIRA}
+    trades, used, free_at = [], set(), 0
+    for ready, _, _, market, i, s, side, stop in sorted(cands):
+        m1 = data[market]
+        ts, o, h, l = (m1[x].to_numpy() for x in ("timestamp", "open", "high", "low"))
+        if s[1] in used or ts[i] < free_at:
             continue
-        side, stop, entry = row.side, row.stop, o[i]
-        if (entry - stop) * side <= 0 or (filtered and not allowed(row, entry, market)):
-            continue
+        lot = lot_for(state) or fall_back
+        entry = o[i]
         target = 2 * entry - stop
         for j in range(i, len(ts)):
             hit = exit_fill(side, stop, target, o[j], h[j], l[j])
@@ -148,10 +179,12 @@ def backtest(market, m1, t, filtered=True):
                 break
         else:
             continue
-        gross, cost, net = pnl(market, side, entry, hit[0])
-        trades.append(dict(market=market, session=s[0], session_id=s[1], entry_time=int(ts[i]), exit_time=int(ts[j]),
-                           side="BUY" if side == 1 else "SELL", entry=entry, stop=stop, target=target,
-                           exit=hit[0], result=hit[1], gross=gross, costs=cost, net=net))
+        gross, cost, net = pnl(market, side, entry, hit[0], lot)
+        state["balance"] += net
+        trades.append(dict(market=market, session=s[0], session_id=s[1], entry_time=int(ts[i]),
+                           exit_time=int(ts[j]), side="BUY" if side == 1 else "SELL", lot=lot, entry=entry,
+                           stop=stop, target=target, exit=hit[0], result=hit[1], gross=gross, costs=cost,
+                           net=net, balance=state["balance"]))
         used.add(s[1])
         free_at = ts[j] + 60
     return pd.DataFrame(trades)

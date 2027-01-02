@@ -1,31 +1,41 @@
-"""BTC/USD backtester. Run:  python3 backtester.py  (needs data/btcusd_1min_all.csv.gz)"""
+"""Strategy rules and backtester for BTC/USD and EUR/USD on 3-minute candles."""
+import glob
 import numpy as np
 import pandas as pd
 
-COMMISSION = 0.001   # 0.10% of trade value, each side
-SLIPPAGE = 0.0002    # 0.02% of price, each side, always against us
-LOT = 0.01           # BTC, never changes
-TIMEFRAMES = [5, 15, 30, 60]
-MIN = 60
+TF = 3
+MARKETS = {  # units for 0.01 lot, commission and slippage per side (estimates)
+    "BTCUSD": dict(units=0.01, commission=0.001, slippage=0.0002, digits=0),
+    "EURUSD": dict(units=1000, commission=0.00003, slippage=0.00004, digits=5),
+}
+# Sessions in UTC minutes of the day. Lagos is UTC+1.
+SESSIONS = {"night": (22 * 60 + 45, 1 * 60), "morning": (7 * 60, 11 * 60)}  # 23:45-02:00, 08:00-12:00
 
 
-def load(path="data/btcusd_1min_all.csv.gz"):
-    d = pd.read_csv(path, usecols=["timestamp", "open", "high", "low", "close", "volume"])
-    # Zero-volume rows are filler: nobody traded, so they can't be used.
-    return d[d.volume > 0].reset_index(drop=True)
+def session_of(ts):
+    """(name, id) of the session a UTC timestamp falls in, else None."""
+    m = (ts % 86400) // 60
+    a, b = SESSIONS["morning"]
+    if a <= m < b:
+        return "morning", f"{ts // 86400}m"
+    a, b = SESSIONS["night"]
+    if m >= a:
+        return "night", f"{ts // 86400}n"
+    if m < b:
+        return "night", f"{ts // 86400 - 1}n"
+    return None
 
 
 def candles(m1, tf):
-    g = m1.groupby(m1.timestamp // (tf * MIN) * (tf * MIN))
-    c = g.agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"))
-    return c   # index = candle OPEN time; usable only from index + tf minutes
+    g = m1.groupby(m1.timestamp // (tf * 60) * (tf * 60))
+    return g.agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"))
 
 
 def supertrend(c, period=12, mult=2.0):
     pc = c.close.shift()
     tr = pd.concat([c.high - c.low, (c.high - pc).abs(), (c.low - pc).abs()], axis=1).max(axis=1)
     atr = tr.ewm(alpha=1 / period, adjust=False, min_periods=period).mean().to_numpy()
-    src, close = c.low.to_numpy(), c.close.to_numpy()   # source = low, as requested
+    src, close = c.low.to_numpy(), c.close.to_numpy()
     n = len(c)
     line, trend = np.full(n, np.nan), np.zeros(n, int)
     up = dn = np.nan
@@ -45,22 +55,60 @@ def supertrend(c, period=12, mult=2.0):
     return trend, line
 
 
-def signals(c):
+def swings(m1, tf):
+    """Swing highs/lows on a higher timeframe. A swing needs 2 candles on each side,
+    so it only becomes known when the 2nd candle after it has closed."""
+    c = candles(m1, tf)
+    out = {}
+    for name, col, roll in (("hi", c.high, c.high.rolling(5).max()), ("lo", c.low, c.low.rolling(5).min())):
+        s = col.shift(2).where(col.shift(2) == roll).dropna()
+        d = pd.DataFrame({name: s, name + "_prev": s.shift()})
+        d["known"] = d.index.to_numpy() + tf * 60
+        out[name] = d
+    return out
+
+
+def table(m1):
+    """One row per 3-minute candle with every condition. Uses only closed candles."""
+    c = candles(m1, TF)
     ema = c.high.ewm(span=200, adjust=False, min_periods=200).mean()
     lo, hi = c.low.rolling(16).min(), c.high.rolling(16).max()
     k = (100 * (c.close - lo) / (hi - lo).replace(0, np.nan)).rolling(3).mean()
     trend, line = supertrend(c)
-    prev = k.shift()
-    cross_up = (prev < 30) & (k >= 30) & (prev.rolling(5).min() <= 20)
-    cross_dn = (prev > 70) & (k <= 70) & (prev.rolling(5).max() >= 80)
-    side = np.where((c.close > ema) & (trend == 1) & cross_up, 1,
-                    np.where((c.close < ema) & (trend == -1) & cross_dn, -1, 0))
-    return pd.DataFrame({"side": side, "stop": line, "ema": ema, "k": k}, index=c.index)
+    t = pd.DataFrame({"close": c.close, "ema": ema, "k": k, "st": trend, "stop": line})
+    buy = (t.close > ema) & (t.st == 1) & (k.rolling(10).min() <= 20) & (k >= 30) & (k > k.shift())
+    sell = (t.close < ema) & (t.st == -1) & (k.rolling(10).max() >= 80) & (k <= 70) & (k < k.shift())
+    raw = pd.Series(np.where(buy, 1, np.where(sell, -1, 0)), index=t.index)
+    t["side"] = raw.where(raw != raw.shift(), 0)          # only the first candle where all agree
+
+    close_time = pd.DataFrame({"known": t.index.to_numpy() + TF * 60})
+    res, sup = {}, {}
+    for tf in (60, 120, 240):
+        sw = swings(m1, tf)
+        h = pd.merge_asof(close_time, sw["hi"], on="known")
+        l = pd.merge_asof(close_time, sw["lo"], on="known")
+        res[tf], sup[tf] = h.hi.to_numpy(), l.lo.to_numpy()
+        if tf == 240:                                     # 4H market structure
+            up = (h.hi > h.hi_prev) & (l.lo > l.lo_prev)  # higher high and higher low
+            down = (h.hi < h.hi_prev) & (l.lo < l.lo_prev)
+            t["htf"] = np.where(up, 1, np.where(down, -1, 0))
+    price, target = t.close.to_numpy(), 2 * t.close.to_numpy() - t.stop.to_numpy()
+    blocked = np.zeros(len(t), bool)
+    for tf in res:   # a level between entry and target is in the way
+        blocked |= (t.side.to_numpy() == 1) & (res[tf] > price) & (res[tf] < target)
+        blocked |= (t.side.to_numpy() == -1) & (sup[tf] < price) & (sup[tf] > target)
+    t["clear"] = ~blocked
+    return t
+
+
+def allowed(row, price, market):
+    """The higher-timeframe checks plus 'is the reward bigger than the cost?'"""
+    cost = 2 * (MARKETS[market]["commission"] + MARKETS[market]["slippage"]) * price
+    return bool(row.htf == row.side and row.clear and abs(price - row.stop) > cost)
 
 
 def exit_fill(side, stop, target, o, h, l):
-    """Return (price, reason) if this minute closes the trade, else None.
-    Stop is checked first: if both are touched in one minute we assume the loss."""
+    """Stop is checked first: if both are touched in one minute we count the loss."""
     if side == 1:
         if o <= stop: return o, "stop (gap)"
         if l <= stop: return stop, "stop"
@@ -72,120 +120,53 @@ def exit_fill(side, stop, target, o, h, l):
     return None
 
 
-def backtest(m1, tf, sig=None, keep_open=False):
-    if sig is None:
-        sig = signals(candles(m1, tf))
+def pnl(market, side, raw_entry, raw_exit):
+    p = MARKETS[market]
+    gross = side * (raw_exit - raw_entry) * p["units"]
+    cost = (p["commission"] + p["slippage"]) * (raw_entry + raw_exit) * p["units"]
+    return gross, cost, gross - cost
+
+
+def backtest(market, m1, t, filtered=True):
     ts, o, h, l = (m1[x].to_numpy() for x in ("timestamp", "open", "high", "low"))
-    s = sig[sig.side != 0]
-    trades, last_day, free_at = [], None, 0
-    for t0, side, stop in zip(s.index.to_numpy(), s.side.to_numpy(), s.stop.to_numpy()):
-        ready = t0 + tf * MIN                       # candle has closed
-        i = np.searchsorted(ts, ready)              # first traded minute after that
-        if i >= len(ts) or ts[i] - ready >= tf * MIN:
+    trades, used, free_at = [], set(), 0
+    for row in t[t.side != 0].itertuples():
+        ready = row.Index + TF * 60
+        i = np.searchsorted(ts, ready)
+        if i >= len(ts) or ts[i] - ready >= TF * 60:
             continue
-        day, sec = divmod(int(ts[i]), 86400)
-        if not 7 * 3600 <= sec < 11 * 3600:         # 08:00-12:00 Nigeria = 07:00-11:00 UTC
+        s = session_of(int(ts[i]))
+        if not s or s[1] in used or ts[i] < free_at:
             continue
-        if day == last_day or ts[i] < free_at:      # one a day, one at a time
+        side, stop, entry = row.side, row.stop, o[i]
+        if (entry - stop) * side <= 0 or (filtered and not allowed(row, entry, market)):
             continue
-        raw = o[i]
-        if (raw - stop) * side <= 0:                # already past the stop: no trade
-            continue
-        # Fill at a traded price (inside the minute's range); charge the rest of slippage as cost.
-        entry = min(raw * (1 + SLIPPAGE), h[i]) if side == 1 else max(raw * (1 - SLIPPAGE), l[i])
-        risk = abs(entry - stop)
-        target = entry + side * risk
+        target = 2 * entry - stop
         for j in range(i, len(ts)):
             hit = exit_fill(side, stop, target, o[j], h[j], l[j])
             if hit:
                 break
         else:
-            if keep_open:                           # used by the live alert program
-                trades.append(dict(entry_time=int(ts[i]), side="BUY" if side == 1 else "SELL",
-                                   entry=entry, stop=stop, target=target, result="open"))
-                break
-            continue                                # still open at end of data: not counted
-        level, why = hit
-        ex = max(level * (1 - SLIPPAGE), l[j]) if side == 1 else min(level * (1 + SLIPPAGE), h[j])
-        extra_slip = (raw * SLIPPAGE - abs(entry - raw)) + (level * SLIPPAGE - abs(ex - level))
-        gross = side * (level - raw) * LOT          # before any cost
-        fill_pnl = side * (ex - entry) * LOT
-        costs = gross - fill_pnl + extra_slip * LOT + COMMISSION * (entry + ex) * LOT
-        net = gross - costs
-        trades.append(dict(signal_candle=t0, entry_time=int(ts[i]), exit_time=int(ts[j]),
+            continue
+        gross, cost, net = pnl(market, side, entry, hit[0])
+        trades.append(dict(market=market, session=s[0], session_id=s[1], entry_time=int(ts[i]), exit_time=int(ts[j]),
                            side="BUY" if side == 1 else "SELL", entry=entry, stop=stop, target=target,
-                           exit=ex, result=why, gross=gross, costs=costs, net=net,
-                           gross_R=gross / (risk * LOT), net_R=net / (risk * LOT)))
-        last_day, free_at = day, ts[j] + MIN
+                           exit=hit[0], result=hit[1], gross=gross, costs=cost, net=net))
+        used.add(s[1])
+        free_at = ts[j] + 60
     return pd.DataFrame(trades)
 
 
-def stats(t):
-    if len(t) == 0:
-        return {"Trades": 0}
-    eq = t.net.cumsum()
-    loss = -t.net[t.net < 0].sum()
-    return {"Trades": len(t),
-            "Win rate before costs %": round(100 * (t.gross > 0).mean(), 1),
-            "Win rate after costs %": round(100 * (t.net > 0).mean(), 1),
-            "Profit before costs $": round(t.gross.sum(), 2),
-            "Costs paid $": round(t.costs.sum(), 2),
-            "Profit after costs $": round(t.net.sum(), 2),
-            "Average per trade, before costs (R)": round(t.gross_R.mean(), 3),
-            "Average per trade, after costs (R)": round(t.net_R.mean(), 3),
-            "Profit factor": round(t.net[t.net > 0].sum() / loss, 2) if loss else None,
-            "Worst drop $": round((eq - eq.cummax().clip(lower=0)).min(), 2)}
+def load_btc(path):
+    d = pd.read_csv(path, usecols=["timestamp", "open", "high", "low", "close", "volume"])
+    return d[d.volume > 0].drop(columns="volume").reset_index(drop=True)
 
 
-def year_ts(y):
-    return int(pd.Timestamp(f"{y}-01-01", tz="UTC").timestamp())
-
-
-def main():
-    m1 = load()
-    train = m1[m1.timestamp < year_ts(2017)].reset_index(drop=True)
-    # Choose the candle size with 2012-2016 ONLY.
-    choice = {}
-    for tf in TIMEFRAMES:
-        t = backtest(train, tf)
-        choice[tf] = stats(t)
-        print(tf, "min (2012-2016):", choice[tf])
-    ok = [tf for tf in TIMEFRAMES if choice[tf]["Trades"] >= 100]
-    best = max(ok, key=lambda x: choice[x]["Average per trade, after costs (R)"])
-    print("LOCKED candle size:", best)
-
-    # Indicators may warm up on earlier candles; trades only count from 2017.
-    full = backtest(m1, best)
-    a = backtest(train, best)
-    b = full[full.entry_time >= year_ts(2017)].reset_index(drop=True)
-    table = pd.DataFrame({"2012-2016 (build)": stats(a), "2017-2026 (test)": stats(b)})
-    print(table.to_string())
-
-    j = pd.concat([a.assign(period="build"), b.assign(period="test")], ignore_index=True)
-    for col in ("signal_candle", "entry_time", "exit_time"):
-        j[col] = pd.to_datetime(j[col], unit="s") + pd.Timedelta(hours=1)   # Nigeria time
-    j["reason"] = np.where(j.side == "BUY",
-                           "Above EMA, Supertrend buy, Stochastic rose 20 to 30",
-                           "Below EMA, Supertrend sell, Stochastic fell 80 to 70")
-    j.to_csv("trading_journal.csv", index=False)
-
-    print("\nBy year (test):")
-    y = pd.to_datetime(b.entry_time, unit="s").dt.year
-    print(b.groupby(y).agg(trades=("net", "size"), gross=("gross", "sum"), net=("net", "sum")).round(2))
-
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(2, 1, figsize=(6, 7))
-    for axis, (name, t) in zip(ax, (("2012-2016 (build)", a), ("2017-2026 (test)", b))):
-        x = pd.to_datetime(t.exit_time, unit="s")
-        axis.plot(x, t.gross.cumsum(), label="before costs")
-        axis.plot(x, t.net.cumsum(), label="after costs")
-        axis.axhline(0, color="gray", lw=0.8)
-        axis.set_title(name); axis.set_ylabel("$ with 0.01 BTC"); axis.legend()
-        axis.tick_params(axis="x", rotation=30)
-    plt.tight_layout(); plt.savefig("results_chart.png", dpi=150)
-
-
-if __name__ == "__main__":
-    main()
+def load_eur(folder):
+    files = sorted(glob.glob(f"{folder}/DAT_ASCII_EURUSD_M1_20[12]*.csv"))
+    d = pd.concat(pd.read_csv(f, sep=";", header=None, names=["t", "open", "high", "low", "close", "v"])
+                  for f in files)
+    # HistData times are US Eastern Standard Time without daylight saving (UTC-5).
+    when = pd.to_datetime(d.t, format="%Y%m%d %H%M%S") + pd.Timedelta(hours=5)
+    d["timestamp"] = when.to_numpy().astype("datetime64[s]").astype("int64")
+    return d.drop(columns=["t", "v"]).drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)

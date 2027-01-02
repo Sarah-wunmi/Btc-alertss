@@ -1,226 +1,304 @@
-"""Paper-trading alerts for BTC/USD on 3-minute candles. It CANNOT place orders."""
+"""Paper-trading alerts for BTC/USD and EUR/USD. It CANNOT place orders."""
 import csv, json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import backtester as bt
 
-TF = 3
 LAGOS = timezone(timedelta(hours=1))
+STEP = bt.TF * 60
+DAYS = 15                       # history needed for the 4H trend
+FIELDS = ["entry_time", "pair", "session", "side", "entry", "stop", "target",
+          "exit_time", "exit", "result", "net_usd", "setup"]
+SETUP = "EMA200 + Supertrend + Stochastic + 4H trend + clear path"
+COLS = ["timestamp", "open", "high", "low", "close"]
 
 
 def get_json(url):
-    with urllib.request.urlopen(url, timeout=20) as r:
+    req = urllib.request.Request(url, headers={"User-Agent": "btc-alerts/2.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r)
 
 
-def fetch(now, days=3, unfinished=False):
-    """1-minute Bitstamp prices; only finished minutes in which a trade happened."""
-    end, rows = int(now), {}
-    for _ in range(days * 1440 // 1000 + 1):
-        q = urllib.parse.urlencode({"step": 60, "limit": 1000, "end": end})
-        data = get_json(f"https://www.bitstamp.net/api/v2/ohlc/btcusd/?{q}")["data"]["ohlc"]
-        if not data:
+def bitstamp(end):
+    q = urllib.parse.urlencode({"step": 60, "limit": 1000, "end": end})
+    data = get_json(f"https://www.bitstamp.net/api/v2/ohlc/btcusd/?{q}")["data"]["ohlc"]
+    return [[int(x["timestamp"])] + [float(x[k]) for k in COLS[1:]] for x in data if float(x["volume"]) > 0]
+
+
+def twelvedata(end):
+    q = urllib.parse.urlencode({"symbol": "EUR/USD", "interval": "1min", "outputsize": 5000, "timezone": "UTC",
+                                "end_date": datetime.fromtimestamp(end, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                                "apikey": os.environ["TWELVEDATA_KEY"].strip()})
+    data = get_json(f"https://api.twelvedata.com/time_series?{q}")
+    if data.get("status") != "ok":
+        raise RuntimeError(data.get("message", "no data"))
+    at = lambda s: int(datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    return [[at(x["datetime"])] + [float(x[k]) for k in COLS[1:]] for x in data["values"]]
+
+
+SOURCES = {"BTCUSD": bitstamp, "EURUSD": twelvedata}
+cache = {}
+
+
+def fetch(market, now):
+    """1-minute prices including the running minute. Keeps history so later calls are small."""
+    old = cache.get(market)
+    first = int(now) - DAYS * 86400 if old is None else int(old.timestamp.iloc[-1]) - 600
+    rows, end = [], int(now)
+    for _ in range(30):
+        part = SOURCES[market](end)
+        if not part:
             break
-        for x in data:
-            rows[int(x["timestamp"])] = [float(x[k]) for k in ("open", "high", "low", "close", "volume")]
-        end = min(rows) - 60
-    d = pd.DataFrame.from_dict(rows, orient="index", columns=["open", "high", "low", "close", "volume"])
-    d = d.sort_index().rename_axis("timestamp").reset_index()
-    return d[(d.volume > 0) & (d.timestamp + (0 if unfinished else 60) <= now)].reset_index(drop=True)
+        rows += part
+        oldest = min(r[0] for r in part)
+        if oldest <= first:
+            break
+        end = oldest - 60
+    d = pd.DataFrame(rows, columns=COLS)
+    if old is not None:
+        d = pd.concat([old, d])
+    d = d.drop_duplicates("timestamp", keep="last").sort_values("timestamp")
+    d = d[d.timestamp >= int(now) - (DAYS + 1) * 86400].reset_index(drop=True)
+    cache[market] = d
+    return d
 
 
 def clock(t):
     return datetime.fromtimestamp(t, LAGOS).strftime("%d %b %H:%M")
 
 
-def events(m1):
-    """Every entry and exit as (time, key, message, trade)."""
-    out = []
-    for t in bt.backtest(m1, TF, keep_open=True).to_dict("records"):
-        out.append((t["entry_time"], f"in{t['entry_time']}",
-                    f"PAPER {t['side']} entry, {clock(t['entry_time'])}\nPrice {t['entry']:,.0f}\n"
-                    f"Stop {t['stop']:,.0f}\nTarget {t['target']:,.0f}", None))
-        if t["result"] != "open":
-            out.append((int(t["exit_time"]), f"out{t['entry_time']}",
-                        f"PAPER exit, {clock(t['exit_time'])}\nPrice {t['exit']:,.0f} ({t['result']})\n"
-                        f"Result after estimated costs: ${t['net']:.2f}", t))
-    return sorted(out, key=lambda e: e[0])
-
-
-def setup(m1, close_at):
-    """Signal on the 3-minute candle that closes at close_at: (side, stop, price) or None."""
-    d = m1[m1.timestamp < close_at]
-    c = bt.candles(d, TF)
-    if len(c) == 0 or c.index[-1] != close_at - TF * 60:
-        return None
-    last = bt.signals(c).iloc[-1]
-    price = c.close.iloc[-1]
-    if last.side == 0 or (price - last.stop) * last.side <= 0:
-        return None
-    return ("BUY" if last.side == 1 else "SELL"), last.stop, price
-
-
-def steps(m1, close_at):
-    """How far the setup has got on closed candles: (side, number of steps met)."""
-    c = bt.candles(m1[m1.timestamp < close_at], TF)
-    if len(c) < 200:
-        return None
-    x = bt.signals(c).iloc[-1]
-    side = 1 if c.close.iloc[-1] > x.ema else -1
-    met = 1
-    if bt.supertrend(c)[0][-1] == side:
-        met = 2
-        k = bt.signals(c).k.iloc[-5:]                   # Stochastic reached 20 (or 80), not yet crossed 30 (70)
-        if (side == 1 and k.min() <= 20 and k.iloc[-1] < 30) or (side == -1 and k.max() >= 80 and k.iloc[-1] > 70):
-            met = 3
-    return side, met
-
-
-def step_message(side, met, when):
-    buy = side == 1
-    done = [f"1. Price is {'above' if buy else 'below'} the EMA 200",
-            f"2. Supertrend says {'BUY' if buy else 'SELL'}",
-            f"3. Stochastic reached {20 if buy else 80}"]
-    wait = ["Waiting for Supertrend.", f"Waiting for Stochastic to reach {20 if buy else 80}.",
-            f"Waiting for Stochastic to cross {30 if buy else 70}."]
-    return (f"{'BUY' if buy else 'SELL'} setup, {clock(when)}: {met} of 4 steps\n"
-            + "\n".join("✅ " + d for d in done[:met]) + "\n⏳ " + wait[met - 1])
-
-
 def send(text):
     body = json.dumps({"content": text}).encode()
     req = urllib.request.Request(os.environ["DISCORD_WEBHOOK_URL"].strip(), body,
-                                 {"Content-Type": "application/json", "User-Agent": "btc-alerts/1.0"})
+                                 {"Content-Type": "application/json", "User-Agent": "btc-alerts/2.0"})
     urllib.request.urlopen(req, timeout=20).read()
 
 
-def journal(start, end, title, path="trades.csv"):
-    """Messages summarising trades entered from start to end (both dates included)."""
+def fmt(market, x):
+    return f"{x:,.{bt.MARKETS[market]['digits']}f}"
+
+
+def load_state():
+    try:
+        with open("state.json") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"open": [], "used": []}
+
+
+def save_state(state):
+    state["used"] = state["used"][-20:]
+    with open("state.json", "w") as f:
+        json.dump(state, f)
+
+
+def record(t):
+    new = not os.path.exists("journal.csv")
+    with open("journal.csv", "a", newline="") as f:
+        w = csv.DictWriter(f, FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow(t)
+
+
+def check_exits(state, market, m1, now):
+    for t in [t for t in state["open"] if t["pair"] == market]:
+        side = 1 if t["side"] == "BUY" else -1
+        for r in m1[(m1.timestamp >= t["ts"]) & (m1.timestamp + 60 <= now)].itertuples():
+            hit = bt.exit_fill(side, t["stop"], t["target"], r.open, r.high, r.low)
+            if not hit:
+                continue
+            net = bt.pnl(market, side, t["entry"], hit[0])[2]
+            full = lambda x: datetime.fromtimestamp(x, LAGOS).strftime("%Y-%m-%d %H:%M")
+            send(f"PAPER exit {market}, {clock(r.timestamp)}\nPrice {fmt(market, hit[0])} ({hit[1]})\n"
+                 f"{'PROFIT' if net > 0 else 'LOSS'} after estimated costs: ${net:.2f}")
+            record(dict(entry_time=full(t["ts"]), pair=market, session=t["session"], side=t["side"],
+                        entry=t["entry"], stop=t["stop"], target=t["target"], exit_time=full(r.timestamp),
+                        exit=hit[0], result=hit[1], net_usd=round(net, 2), setup=SETUP))
+            state["open"].remove(t)
+            save_state(state)
+            break
+
+
+def candle_row(m1, close_at):
+    """Conditions on the candle that closes at close_at, or None if there is no data for it."""
+    t = bt.table(m1[m1.timestamp < close_at])
+    if len(t) < 200 or t.index[-1] != close_at - STEP:
+        return None
+    return t.iloc[-1]
+
+
+def signal_text(kind, market, row, when):
+    price = row.close
+    return (f"{kind}: PAPER {'BUY' if row.side == 1 else 'SELL'} {market}, {clock(when)}\n"
+            f"Entry about {fmt(market, price)}\nStop {fmt(market, row.stop)}\n"
+            f"Target {fmt(market, 2 * price - row.stop)}\nLot 0.01")
+
+
+def progress(m1, row, close_at):
+    """(side, steps met) and the checklist message."""
+    side = 1 if row.close > row.ema else -1
+    k = bt.table(m1[m1.timestamp < close_at]).k.iloc[-10:]
+    checks = [(f"Price {'above' if side == 1 else 'below'} EMA 200", True),
+              (f"Supertrend says {'BUY' if side == 1 else 'SELL'}", row.st == side),
+              (f"Stochastic reached {20 if side == 1 else 80}", k.min() <= 20 if side == 1 else k.max() >= 80),
+              (f"4H trend is {'up' if side == 1 else 'down'}", row.htf == side)]
+    met = 0
+    while met < len(checks) and checks[met][1]:
+        met += 1
+    lines = [("✅ " if i < met else "⏳ ") + name for i, (name, _) in enumerate(checks[:met + 1])]
+    return (side, met), "\n".join(lines)
+
+
+def current_session(now):
+    """(name, id, start, end) of the session running now or starting within 90 minutes."""
+    day = int(now) // 86400 * 86400
+    for d in (day - 86400, day, day + 86400):
+        for name, (a, b) in bt.SESSIONS.items():
+            start, end = d + a * 60, d + b * 60 + (86400 if b < a else 0)
+            if start - 5400 <= now < end:
+                return name, bt.session_of(start)[1], start, end
+    return None
+
+
+def journal(start, end, title):
     rows = []
-    if os.path.exists(path):
-        with open(path, newline="") as f:
+    if os.path.exists("journal.csv"):
+        with open("journal.csv", newline="") as f:
             rows = [r for r in csv.DictReader(f) if str(start) <= r["entry_time"][:10] <= str(end)]
-    head = f"JOURNAL: {title} ({start} to {end})\nPaper trades only, 0.01 BTC.\n"
+    head = f"JOURNAL: {title} ({start} to {end})\nPaper trades, 0.01 lot."
     if not rows:
-        return [head + "No completed trades recorded."]
-    net = [float(r["net_usd"]) for r in rows]
-    wins = sum(n > 0 for n in net)
-    head += (f"Trades: {len(rows)}  Wins: {wins}  Losses: {len(rows) - wins}  Win rate: {100 * wins / len(rows):.0f}%\n"
-             f"Result after estimated costs: ${sum(net):.2f}\nBest: ${max(net):.2f}  Worst: ${min(net):.2f}")
+        return [head + "\nNo completed trades recorded."]
+
+    def line(label, rs):
+        net = [float(r["net_usd"]) for r in rs]
+        return (f"{label}: {len(rs)} trades, {sum(n > 0 for n in net)} wins, "
+                f"{sum(n <= 0 for n in net)} losses, P/L ${sum(net):.2f}")
+
+    head += "\n" + line("TOTAL", rows)
+    for key in ("pair", "session", "setup"):
+        for value in sorted({r[key] for r in rows}):
+            head += "\n" + line(value, [r for r in rows if r[key] == value])
     out = [head]
-    for r, n in zip(rows, net):
-        line = (f"{r['entry_time']} {r['side']}\n  in {float(r['entry']):,.0f}, stop {float(r['stop']):,.0f}, "
-                f"target {float(r['target']):,.0f}\n  out {float(r['exit']):,.0f} at {r['exit_time'][-5:]} "
-                f"({r['result']}), ${n:.2f}\n  why: {r['reason']}")
-        if len(out[-1]) + len(line) > 1800:
-            out.append(line)
+    for r in rows:
+        text = (f"{r['entry_time']} {r['pair']} {r['side']} ({r['session']})\n"
+                f"  in {float(r['entry']):.5g}, out {float(r['exit']):.5g} at {r['exit_time'][-5:]} "
+                f"({r['result']}), ${float(r['net_usd']):.2f}")
+        if len(out[-1]) + len(text) > 1800:
+            out.append(text)
         else:
-            out[-1] += "\n\n" + line
+            out[-1] += "\n" + text
     return out
 
 
 def reports(day, preview=False):
-    """Week report on Sundays, month and year reports on their last day. preview = all three so far."""
     tomorrow = day + timedelta(days=1)
-    due = [(preview or day.weekday() == 6, day - timedelta(days=day.weekday()), "Week"),
-           (preview or tomorrow.month != day.month, day.replace(day=1), "Month"),
-           (preview or tomorrow.year != day.year, day.replace(month=1, day=1), "Year")]
-    for wanted, start, title in due:
+    for wanted, start, title in ((preview or day.weekday() == 6, day - timedelta(days=day.weekday()), "Week"),
+                                 (preview or tomorrow.month != day.month, day.replace(day=1), "Month"),
+                                 (preview or tomorrow.year != day.year, day.replace(month=1, day=1), "Year")):
         if wanted:
             for text in journal(start, day, title):
                 send(text)
                 time.sleep(1)
 
 
-def record(t, path="trades.csv"):
-    new = not os.path.exists(path)
-    with open(path, "a", newline="") as f:
-        w = csv.writer(f)
-        if new:
-            w.writerow(["entry_time", "side", "entry", "stop", "target", "exit_time", "exit", "result", "net_usd", "reason"])
-        full = lambda x: datetime.fromtimestamp(x, LAGOS).strftime("%Y-%m-%d %H:%M")
-        why = ("Above EMA 200, Supertrend buy, Stochastic rose 20 to 30" if t["side"] == "BUY"
-               else "Below EMA 200, Supertrend sell, Stochastic fell 80 to 70")
-        w.writerow([full(t["entry_time"]), t["side"], t["entry"], t["stop"], t["target"],
-                    full(t["exit_time"]), t["exit"], t["result"], round(t["net"], 2), why])
-
-
 def run(now_fn=time.time, sleep=time.sleep):
-    today = datetime.fromtimestamp(now_fn(), timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    at = lambda h, m=0: (today + timedelta(hours=h, minutes=m)).timestamp()
-    start, noon, hard_stop = at(7), at(11), at(11, 45)     # 08:00, 12:00, 12:45 in Lagos
-    since = hard_stop - 86400                              # already reported before this
-    sent, errors, still_open = set(), 0, False
-    while now_fn() < start:
-        sleep(min(60, start - now_fn()))
-    send("Watching BTC/USD (paper only).")
-    ev_last = []
-    told = (0, 0)                                          # side and highest step already sent
-    warned = None                                          # candle we sent GET READY for
-    while True:
+    state = load_state()
+    session = current_session(now_fn())
+    markets = [m for m in bt.MARKETS if m != "EURUSD" or os.environ.get("TWELVEDATA_KEY")]
+    if not session:
+        send("Started outside your sessions, so no new trades. Checking open trades only.")
+    else:
+        name, sid, start, end = session
+        while now_fn() < start:
+            sleep(min(60, start - now_fn()))
+        send(f"Watching {' and '.join(markets)} for the {name} session (paper only)."
+             + ("" if "EURUSD" in markets else "\nEUR/USD is OFF: add the TWELVEDATA_KEY secret."))
+    told, warned, errors = {}, {}, {}
+
+    def read(market):
         try:
-            m1 = fetch(now_fn())
-            ev = ev_last = events(m1)
-            for when, key, text, trade in ev:
-                if when > since and key not in sent:
-                    send(text)
-                    sent.add(key)
-                    if trade:
-                        record(trade)
-            errors = 0
-            traded = any(k.startswith("in") and w >= start for w, k, _, _ in ev)
-            closed = int(now_fn()) // (TF * 60) * (TF * 60)
-            if start <= closed < noon and not traded:
-                now_at = steps(m1, closed)
-                if now_at and (now_at[0] != told[0] or now_at[1] > told[1]):
-                    send(step_message(*now_at, closed))
-                    told = now_at
-            still_open = sum(k.startswith("in") for _, k, _, _ in ev) > sum(k.startswith("out") for _, k, _, _ in ev)
-            if now_fn() >= hard_stop or (now_fn() >= noon + 180 and not still_open):
-                break
+            m1 = fetch(market, now_fn())
+            errors[market] = 0
+            return m1
         except Exception as e:
-            errors += 1
-            print("error:", type(e).__name__)
-            if errors == 5:
-                send("Warning: I have failed 5 times in a row. Check the program.")
-            if now_fn() >= hard_stop:
-                break
+            print("error:", market, type(e).__name__, e if market == "BTCUSD" else "")
+            errors[market] = errors.get(market, 0) + 1
+            if errors[market] == 5:
+                send(f"Warning: 5 failures in a row reading {market}.")
+
+    last_close = None
+    while True:
         now = now_fn()
-        step = TF * 60
-        close_at = (int(now) // step + 1) * step
-        wake = now - now % 60 + 65                         # normal check, once a minute
-        traded = any(k.startswith("in") and w >= start for w, k, _, _ in ev_last)
-        if start <= close_at < noon and not traded:
-            if now < close_at - 30 <= wake:                # 30 seconds before the close
-                sleep(close_at - 30 - now)
-                try:
-                    found = setup(fetch(now_fn(), unfinished=True), close_at)
-                    if found:
-                        warned = close_at
-                        send(f"GET READY: possible PAPER {found[0]} at {clock(close_at)}\n"
-                             f"Price now {found[2]:,.0f}\nNot confirmed yet. Wait.")
-                except Exception as e:
-                    print("error:", type(e).__name__)
-                wake = close_at + 3
-            if warned == close_at and close_at + 3 <= wake:
-                sleep(max(0, close_at + 3 - now_fn()))
-                try:
-                    found = setup(fetch(now_fn(), unfinished=True), close_at)
-                    send(f"CONFIRMED: PAPER {found[0]} now\nPrice about {found[2]:,.0f}" if found
-                         else "CANCELLED: the signal did not hold. No trade.")
-                    warned = None
-                except Exception as e:
-                    print("error:", type(e).__name__)
-        sleep(max(1, wake - now_fn()))
-    send("Finished for today." + (" A trade is still open; I will report it next run." if still_open else ""))
-    reports(today.date())
+        active = session and now < end and sid not in state["used"]
+        close_at = int(now) // STEP * STEP               # the candle that closed most recently
+        next_close = close_at + STEP
+        preview = active and next_close - 30 <= now < next_close and start <= next_close < end
+        fresh = active and close_at != last_close and start <= close_at < end and now - close_at < 60
+        for market in markets:
+            held = any(t["pair"] == market for t in state["open"])
+            if not (active or held):
+                continue
+            m1 = read(market)
+            if m1 is None:
+                continue
+            check_exits(state, market, m1, now)
+            if not active or sid in state["used"]:
+                continue
+            done = m1[m1.timestamp + 60 <= now]
+            if preview:
+                row = candle_row(m1, next_close)
+                if row is not None and row.side != 0 and bt.allowed(row, row.close, market):
+                    warned[market] = next_close
+                    send(signal_text("GET READY (not confirmed)", market, row, next_close))
+            elif fresh:
+                row = candle_row(done if now - close_at >= 60 else m1, close_at)
+                if row is None:
+                    continue
+                if row.side != 0 and bt.allowed(row, row.close, market):
+                    send(signal_text("ENTER NOW", market, row, close_at))
+                    state["open"].append(dict(pair=market, session=name, ts=close_at,
+                                              side="BUY" if row.side == 1 else "SELL", entry=float(row.close),
+                                              stop=float(row.stop), target=float(2 * row.close - row.stop)))
+                    state["used"].append(sid)
+                    save_state(state)
+                    continue
+                if warned.pop(market, None) == close_at:
+                    send(f"CANCELLED {market}: the signal did not hold. No trade.")
+                key, text = progress(m1, row, close_at)
+                old = told.get(market, (0, 0))
+                if key[1] >= 2 and (key[0] != old[0] or key[1] > old[1]):
+                    send(f"{market} setup, {clock(close_at)}\n{text}")
+                    told[market] = key
+        if fresh:
+            last_close = close_at
+        now = now_fn()
+        if not session or now >= end + 45 * 60 or (now >= end and not state["open"]):
+            break
+        nc = int(now) // STEP * STEP + STEP
+        wakes = [now - now % 60 + 65, nc - 30, nc + 3]
+        sleep(max(1, min(w for w in wakes if w > now + 0.5) - now))
+    if not session:
+        for market in {t["pair"] for t in state["open"]} & set(markets):
+            m1 = read(market)
+            if m1 is not None:
+                check_exits(state, market, m1, now_fn())
+    save_state(state)
+    send("Finished." + (" A trade is still open; I will report it on a later run." if state["open"] else ""))
+    if session and session[0] == "morning":
+        reports(datetime.fromtimestamp(now_fn(), LAGOS).date())
 
 
 if __name__ == "__main__":
     if "report" in sys.argv:
         reports(datetime.now(LAGOS).date(), preview=True)
     elif "test" in sys.argv:
-        n = len(fetch(time.time()))
-        send(f"Test OK. I received {n} minutes of prices.")
+        lines = []
+        for m in bt.MARKETS:
+            try:
+                lines.append(f"{m}: OK, {len(fetch(m, time.time()))} minutes of prices")
+            except Exception as e:
+                lines.append(f"{m}: NOT working ({'no TWELVEDATA_KEY secret' if isinstance(e, KeyError) else type(e).__name__})")
+        send("Test\n" + "\n".join(lines))
     else:
         run()
